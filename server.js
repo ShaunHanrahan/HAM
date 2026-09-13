@@ -194,22 +194,67 @@ const WIKI_UA = { "User-Agent": "HAM/1.0 (+https://github.com/ShaunHanrahan/HAM)
 // (not the title/excerpt) keeps precision high.
 const SAT_RE = /\b(satellites?|spacecraft|space ?stations?|space telescopes?|space observator(?:y|ies)|space probes?|orbiters?|cube ?sats?|nano-?satellites?|small-?sats?|carrier rockets?|launch vehicles?|rocket (?:stage|family|body)|space capsules?|crewed spacecraft)\b/i;
 
+// Broader than SAT_RE: used to sanity-check a resolved page's own summary
+// (extract + description) so a generic title match ("Cosmos" the universe,
+// "CSS" the stylesheet language) can't slip through as satellite info. Real
+// spacecraft articles always mention something on this list.
+const SPACE_RE = /\b(satellit\w*|spacecraft|space ?station|space telescope|orbit\w*|cube ?sat\w*|nanosat\w*|smallsat\w*|launch\w*|rocket\w*|space probe|observator\w*|payload|constellation|amsat|oscar|geostationary|geosynchronous|low[- ]earth orbit|module|NASA|ESA|Roscosmos|JAXA|astronaut\w*|cosmonaut\w*)\b/i;
+
 // "NOAA 19" and "NOAA-19" are the same bird: compare titles with case and
 // punctuation stripped so exact matches survive catalog formatting.
 const normTitle = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
 
-// Ordered candidates from one search: exact title matches first (trustworthy
-// even when the article has no Wikidata description — the description gate
-// used to throw these away), then anything the description marks as a space
-// object.
+// Roundup/index pages ("List of NRO launches", "2021 in spaceflight") pass the
+// description gate now and then but are never the right answer for one bird.
+const LISTY_RE = /^(?:lists?|timelines?) of |\bin spaceflight$/i;
+
+// Words too generic to prove a search result is about *this* satellite.
+const GENERIC_TOKENS = new Set(["sat", "satellite", "satellites", "space", "deb", "debris", "rocket", "body", "rb", "block", "flight", "mission", "the", "of", "and"]);
+const meaningfulTokens = s =>
+  String(s || "").toLowerCase().split(/[^a-z0-9]+/)
+    .filter(w => w.length >= 2 && !/^\d+$/.test(w) && !GENERIC_TOKENS.has(w));
+
+// Satellite names tell siblings apart by number ("COSMOS 2564" vs "Kosmos
+// 2553"). When the query and a candidate title both carry numbers but share
+// none, they're different birds — showing the sibling's story would be worse
+// than showing nothing. Titles without numbers (program/constellation pages)
+// are left alone; that fallback is deliberate.
+function numbersClash(query, title) {
+  const q = query.match(/\d+/g), t = title.match(/\d+/g);
+  return !!(q && t && !t.some(n => q.includes(n)));
+}
+
+// A fuzzy search result is only trusted when it shares a real word with the
+// query, so "IRIDIUM 106" can land on "Iridium satellite constellation" but a
+// nonsense name can't grab a generic "CubeSat" page just for sounding spacey.
+function shareToken(query, title) {
+  const q = new Set(meaningfulTokens(query));
+  return meaningfulTokens(title).some(w => q.has(w));
+}
+
+// Ordered candidates from one full-text search: exact title matches first, then
+// results the description marks as a space object — minus list pages, different-
+// numbered siblings, and anything that shares no real word with the query.
 async function wikiSearchSat(query, cacheKey, ttlMs) {
   const url = `https://en.wikipedia.org/w/rest.php/v1/search/page?q=${encodeURIComponent(query)}&limit=6`;
   const search = await cachedFetchJSON(url, cacheKey, ttlMs, "Wikipedia search", { headers: WIKI_UA });
-  const pages = (search && search.pages) || [];
+  const pages = ((search && search.pages) || []).filter(p => !LISTY_RE.test(p.title || ""));
   const want = normTitle(query);
   const exact = pages.filter(p => want && normTitle(p.title) === want);
-  const described = pages.filter(p => SAT_RE.test(p.description || ""));
-  return [...new Set([...exact, ...described])];
+  const described = pages.filter(p =>
+    SAT_RE.test(p.description || "") && !numbersClash(query, p.title || "") && shareToken(query, p.title || ""));
+  return [...new Set([...exact, ...described])].map(p => p.key || p.title);
+}
+
+// Wikipedia's "nearmatch" search is its go-to-page lookup: case-insensitive
+// and aware of the redirect table, so catalog spellings land on the article
+// the same way a Google search does ("BLUEWALKER 3" -> Bluewalker 3,
+// "AO-91" -> the Fox-1B redirect). At most one hit; null when there's none.
+async function wikiNearMatch(query, cacheKey, ttlMs) {
+  const url = `https://en.wikipedia.org/w/api.php?action=query&format=json&list=search&srwhat=nearmatch&srsearch=${encodeURIComponent(query)}`;
+  const s = await cachedFetchJSON(url, cacheKey, ttlMs, "Wikipedia nearmatch", { headers: WIKI_UA });
+  const title = s?.query?.search?.[0]?.title;
+  return title && !LISTY_RE.test(title) ? title : null;
 }
 
 // Exact lookup: NORAD catalogue number -> English Wikipedia article title, via
@@ -239,34 +284,68 @@ async function wikiInfo(name, noradId, cacheKey, ttlMs) {
   // summaries of *found* pages keep the full TTL — they barely change.
   const lookupTtl = Math.min(ttlMs, 3_600_000);
 
-  // ID-first: an exact Wikidata SATCAT (P377) match, when the satellite has one.
-  const titles = [];
-  const idTitle = noradId ? await wikidataTitleByNorad(noradId, cacheKey, lookupTtl) : null;
-  if (idTitle) titles.push(idTitle);
-  if (!titles.length) {
-    // Fallback — name search. Try the full name first (catches per-satellite
-    // pages like NOAA-19); if nothing usable, retry with a simplified name
-    // (drop parentheticals + the trailing catalogue number, e.g.
-    // STARLINK-1234 -> STARLINK) to catch the constellation/program page.
-    titles.push(...(await wikiSearchSat(name, cacheKey + ":s1", lookupTtl)).map(p => p.key || p.title));
-    if (!titles.length) {
-      const simple = name.replace(/\(.*?\)/g, " ").split(/[\s-]*\d/)[0].replace(/[\s\-_/]+$/, "").trim();
-      if (simple.length >= 2 && simple.toLowerCase() !== name.toLowerCase())
-        titles.push(...(await wikiSearchSat(simple, cacheKey + ":s2", lookupTtl)).map(p => p.key || p.title));
-    }
-  }
-  // Walk the candidates instead of betting everything on the first: a title
-  // whose summary is a disambiguation page, has no extract, or 404s just means
-  // we try the next one. Per-title cache key — one key can't serve them all.
-  for (const title of [...new Set(titles)].slice(0, 3)) {
+  // Fetch a title's summary and accept it only if it's a real article (not a
+  // disambiguation stub, has an extract). `trusted` skips the space-topic check
+  // — reserved for the P377 id match, which is a satellite by definition; every
+  // fuzzier title has to prove it's actually about a space object so a generic
+  // page ("Cosmos" the universe, "CSS" the language) can't sneak through.
+  const summaryFor = async (title, trusted) => {
     try {
       const sum = await cachedFetchJSON(
         `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`,
         cacheKey + ":p:" + title, ttlMs, "Wikipedia summary", { headers: WIKI_UA });
-      if (sum && sum.type !== "disambiguation" && sum.extract) return sum;
-    } catch (_) { /* next candidate */ }
+      if (!sum || sum.type === "disambiguation" || !sum.extract) return null;
+      if (!trusted && !SPACE_RE.test((sum.extract || "") + " " + (sum.description || ""))) return null;
+      return sum;
+    } catch (_) { return null; }
+  };
+  // Walk a list of candidate titles, returning the first that resolves.
+  const walk = async (titles, trusted) => {
+    for (const t of [...new Set(titles)].slice(0, 4)) {
+      const sum = await summaryFor(t, trusted);
+      if (sum) return sum;
+    }
+    return null;
+  };
+
+  // 1. ID-first: an exact Wikidata SATCAT (P377) match. Trusted outright.
+  const idTitle = noradId ? await wikidataTitleByNorad(noradId, cacheKey, lookupTtl) : null;
+  if (idTitle && !LISTY_RE.test(idTitle)) {
+    const sum = await summaryFor(idTitle, true);
+    if (sum) return sum;
   }
-  return null;
+
+  // 2. Near-match: resolves catalog spellings through Wikipedia's own redirect
+  // table, the way Google finds these. Try the full name; only if that misses,
+  // try the parenthetical halves on their own — the inside first (a name like
+  // "FUNCUBE-1 (AO-73)" or "CSS (TIANHE)" is often best known by its inner
+  // designation, and it's more specific than a generic outer acronym).
+  const nmTitles = [];
+  try {
+    const nm = await wikiNearMatch(name, cacheKey + ":nm1", lookupTtl);
+    if (nm) nmTitles.push(nm);
+    const paren = name.match(/^([^(]+)\((.+?)\)/);
+    if (!nmTitles.length && paren) {
+      const inside = await wikiNearMatch(paren[2].trim(), cacheKey + ":nm2", lookupTtl);
+      if (inside) nmTitles.push(inside);
+      const outside = await wikiNearMatch(paren[1].trim(), cacheKey + ":nm3", lookupTtl);
+      if (outside) nmTitles.push(outside);
+    }
+  } catch (_) { /* degrade to full-text search */ }
+  const nmHit = await walk(nmTitles, false);
+  if (nmHit) return nmHit;
+
+  // 3. Full-text search. Try the full name first (catches per-satellite pages
+  // like NOAA-19); if nothing usable, retry with a simplified name (drop
+  // parentheticals + the trailing catalogue number, e.g. STARLINK-1234 ->
+  // STARLINK) to catch the constellation/program page.
+  let searchTitles = await wikiSearchSat(name, cacheKey + ":s1", lookupTtl);
+  if (!searchTitles.length) {
+    const simple = name.replace(/\(.*?\)/g, " ").split(/[\s-]*\d/)[0].replace(/[\s\-_/]+$/, "").trim();
+    if (simple.length >= 2 && simple.toLowerCase() !== name.toLowerCase())
+      searchTitles = await wikiSearchSat(simple, cacheKey + ":s2", lookupTtl);
+  }
+  return walk(searchTitles, false);
 }
 
 // --- routing ----------------------------------------------------------------
