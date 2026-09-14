@@ -7,6 +7,9 @@ WORKDIR /app
 COPY --chown=node:node package.json server.js vendor.mjs ./
 COPY --chown=node:node docker ./docker
 COPY --chown=node:node public ./public
+# The baked lookup tables the server reads at startup: catalogue number to
+# Wikipedia article, and the owner/launch-site codes.
+COPY --chown=node:node data ./data
 
 USER node
 RUN node docker/prefetch-vendor.mjs

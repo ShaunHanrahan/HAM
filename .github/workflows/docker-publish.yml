@@ -11,6 +11,9 @@ on:
       - vendor.mjs
       - package.json
       - public/**
+      # Baked lookup tables ship inside the image, so a refresh of these needs
+      # a rebuild to reach it.
+      - data/**
       - .github/workflows/docker-publish.yml
   workflow_dispatch:
 
