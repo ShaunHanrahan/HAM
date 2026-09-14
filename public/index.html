@@ -1260,15 +1260,16 @@
   // doesn't — the owner and launch-site tables get rebuilt now and then, and a
   // stale copy shouldn't outlive that.
   const SATINFO_TTL = 30 * 24 * 3600 * 1000;
+  const SATINFO_V = 2;   // bump when the fact set changes so older copies are ignored
   function cachedSatInfo(id) {
     try {
       const o = JSON.parse(localStorage.getItem("satinfo:" + id));
-      if (o && o.info && Date.now() - o.t < SATINFO_TTL) return o.info;
+      if (o && o.info && o.v === SATINFO_V && Date.now() - o.t < SATINFO_TTL) return o.info;
     } catch (e) {}
     return null;
   }
   function storeSatInfo(id, info) {
-    try { localStorage.setItem("satinfo:" + id, JSON.stringify({ info, t: Date.now() })); } catch (e) {}
+    try { localStorage.setItem("satinfo:" + id, JSON.stringify({ info, t: Date.now(), v: SATINFO_V })); } catch (e) {}
   }
 
   function setSatrec(id, l1, l2) {
@@ -2381,6 +2382,10 @@
     ["Launched",         d => d.launched],
     ["Owner",            d => d.country],
     ["Type",             d => d.type],
+    ["Orbit",            d => d.orbit],
+    ["Apogee × perigee", d => (d.apogeeKm != null && d.perigeeKm != null
+      ? `${Math.round(d.apogeeKm).toLocaleString()} × ${Math.round(d.perigeeKm).toLocaleString()} km`
+      : null)],
     ["Launch site",      d => d.launchSite],
     ["Status",           d => d.status],
     ["Size",             d => d.size],

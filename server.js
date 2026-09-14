@@ -409,10 +409,42 @@ function loadCatalog() {
       owner: at("OWNER"), launched: at("LAUNCH_DATE"), site: at("LAUNCH_SITE"),
       decayed: at("DECAY_DATE"), rcs: at("RCS"), status: at("OPS_STATUS_CODE"),
       period: at("PERIOD"), inclination: at("INCLINATION"),
-      apogee: at("APOGEE"), perigee: at("PERIGEE")
+      apogee: at("APOGEE"), perigee: at("PERIGEE"), center: at("ORBIT_CENTER")
     });
   }
   console.log(`  🛰  catalogue: ${SATCAT.size.toLocaleString()} objects`);
+}
+
+// Most things orbit Earth, but the catalogue also tracks probes out at other
+// planets, craft parked at Lagrange points, and modules whose "centre" is
+// another catalogued object — the ISS modules orbit 25544, not Earth.
+const ORBIT_CENTERS = {
+  SU: "Heliocentric orbit", MO: "Lunar orbit", MA: "Mars orbit", VE: "Venus orbit",
+  JU: "Jupiter orbit", SS: "Leaving the solar system", EM: "Earth–Moon system",
+  EL: "Earth–Moon Lagrange point", EL1: "Sun–Earth L1", EL2: "Sun–Earth L2"
+};
+
+// CelesTrak's own ORBIT_TYPE column is "ORB" for all but a handful of rows, so
+// the classification people actually mean by orbit type is worked out here from
+// the shape of the orbit itself.
+function orbitClass(r) {
+  const num = v => (v && !isNaN(parseFloat(v)) ? parseFloat(v) : null);
+  const centre = (r.center || "").trim();
+  if (centre && centre !== "EA") {
+    if (/^\d+$/.test(centre)) {                       // docked to / part of another object
+      const host = SATCAT.get(String(Number(centre)));
+      return host && host.name ? `Attached to ${host.name}` : "Attached to another object";
+    }
+    return ORBIT_CENTERS[centre] || null;
+  }
+  const apo = num(r.apogee), peri = num(r.perigee), period = num(r.period), inc = num(r.inclination);
+  if (apo == null || peri == null) return null;
+  if (apo - peri > 5000) return "Highly elliptical orbit";   // Molniya, telescopes, transfer orbits
+  if (period != null && period > 1400 && period < 1472)
+    return inc != null && inc < 25 ? "Geostationary orbit" : "Geosynchronous orbit";
+  if (apo < 2000) return "Low Earth orbit";
+  if (apo < 35586) return "Medium Earth orbit";
+  return "High Earth orbit";
 }
 
 // Catalogue row -> the shape the info panel wants, with CelesTrak's short codes
@@ -426,6 +458,7 @@ function satInfo(id) {
     name: r.name || null,
     intlDesignator: r.intl || null,
     type: OBJECT_TYPES[r.type] || r.type || null,
+    orbit: orbitClass(r),
     country: CODES.owners[r.owner] || r.owner || null,
     launched: r.launched || null,
     launchSite: CODES.sites[r.site] || r.site || null,
