@@ -7,6 +7,7 @@
 // articles get written, CelesTrak adds a launch site — so a refresh every few
 // months is plenty.
 import fs from "fs";
+import zlib from "zlib";
 import path from "path";
 import { fileURLToPath } from "url";
 
@@ -86,6 +87,24 @@ async function scrapeCodes(page) {
   return out;
 }
 
+// A copy of the on-orbit catalogue is committed so object facts are never blank
+// (see loadCatalog in server.js). Only the full bulk file is worth baking — the
+// active-payloads fallback drops every rocket body and piece of debris — so if
+// CelesTrak refuses it, the existing copy is left exactly as it is rather than
+// being overwritten with something thinner.
+async function buildCatalogue() {
+  const res = await fetch("https://celestrak.org/pub/satcat.csv", { headers: UA, signal: AbortSignal.timeout(180_000) });
+  if (!res.ok) throw new Error(`bulk catalogue responded ${res.status}`);
+  const lines = (await res.text()).split(/\r?\n/).filter(Boolean);
+  const decayIdx = lines[0].split(",").indexOf("DECAY_DATE");
+  if (decayIdx < 0) throw new Error("unexpected catalogue columns");
+  const kept = lines.slice(1).filter(l => !(l.split(",")[decayIdx] || "").trim());
+  if (kept.length < 20000) throw new Error(`only ${kept.length} on-orbit rows — that's the reduced feed`);
+  fs.writeFileSync(path.join(DATA_DIR, "satcat-onorbit.csv.gz"),
+    zlib.gzipSync(Buffer.from([lines[0], ...kept].join("\n") + "\n"), { level: 9 }));
+  return kept.length;
+}
+
 const noradWiki = await buildNoradWiki();
 const [owners, sites] = await Promise.all([scrapeCodes("sources"), scrapeCodes("launchsites")]);
 // Only eight of these and the page runs them together with their descriptions,
@@ -99,6 +118,13 @@ const status = {
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.writeFileSync(path.join(DATA_DIR, "norad-wiki.json"), JSON.stringify(noradWiki));
 fs.writeFileSync(path.join(DATA_DIR, "satcat-codes.json"), JSON.stringify({ owners, sites, status }, null, 1));
+
+try {
+  const n = await buildCatalogue();
+  console.log(`  ✓ satcat-onorbit.csv.gz  ${n.toLocaleString()} objects in orbit`);
+} catch (e) {
+  console.warn(`  ⚠ catalogue not refreshed (${e.message}) — keeping the committed copy`);
+}
 
 console.log(`  ✓ norad-wiki.json    ${Object.keys(noradWiki).length} satellites with an article`);
 console.log(`  ✓ satcat-codes.json  ${Object.keys(owners).length} owners, ${Object.keys(sites).length} launch sites, ${Object.keys(status).length} statuses`);

@@ -4,6 +4,7 @@
 
 import http from "http";
 import fs from "fs";
+import zlib from "zlib";
 import path from "path";
 import { fileURLToPath } from "url";
 import { ensureVendor } from "./vendor.mjs";
@@ -392,12 +393,28 @@ function splitCSV(line) {
   return out;
 }
 
+// A copy of the on-orbit catalogue ships with the code, so object facts are
+// never blank: CelesTrak refuses the bulk download often enough that relying on
+// it alone left the panel with nothing to say. Anything freshly downloaded is
+// layered on top afterwards, so a good download still wins row for row and adds
+// the decayed objects the bundled copy leaves out.
 function loadCatalog() {
-  let text;
-  try { text = fs.readFileSync(path.join(__dirname, "public", "vendor", "satcat.csv"), "utf8"); }
-  catch (e) { return console.warn("  ⚠ no satellite catalogue — object facts will be unavailable"); }
+  let loaded = 0;
+  try {
+    loaded += parseCatalog(zlib.gunzipSync(
+      fs.readFileSync(path.join(__dirname, "data", "satcat-onorbit.csv.gz"))).toString("utf8"));
+  } catch (e) { /* no bundled copy — a download may still cover it */ }
+  try {
+    loaded += parseCatalog(fs.readFileSync(path.join(__dirname, "public", "vendor", "satcat.csv"), "utf8"));
+  } catch (e) { /* nothing downloaded — the bundled copy stands on its own */ }
+  if (!SATCAT.size) return console.warn("  ⚠ no satellite catalogue — object facts will be unavailable");
+  console.log(`  🛰  catalogue: ${SATCAT.size.toLocaleString()} objects`);
+}
+
+function parseCatalog(text) {
   const lines = text.split(/\r?\n/);
   const col = Object.fromEntries(splitCSV(lines[0]).map((h, i) => [h.trim(), i]));
+  let n = 0;
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i]) continue;
     const c = splitCSV(lines[i]);
@@ -411,8 +428,9 @@ function loadCatalog() {
       period: at("PERIOD"), inclination: at("INCLINATION"),
       apogee: at("APOGEE"), perigee: at("PERIGEE"), center: at("ORBIT_CENTER")
     });
+    n++;
   }
-  console.log(`  🛰  catalogue: ${SATCAT.size.toLocaleString()} objects`);
+  return n;
 }
 
 // Most things orbit Earth, but the catalogue also tracks probes out at other
