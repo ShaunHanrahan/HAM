@@ -306,6 +306,15 @@
   #wiki-title { margin: 0 0 8px; padding-right: 28px; font-size: 18px; color: var(--accent); }
   #wiki-extract { margin: 0 0 12px; font-size: 13px; line-height: 1.55; color: var(--text); }
   #wiki-link { font-size: 13px; }
+  /* Catalogue facts — every object has these, so they lead the card */
+  #wiki-facts {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px;
+    margin: 0 0 12px; font-size: 13px;
+  }
+  #wiki-facts:empty { display: none; }
+  #wiki-facts div span { display: block; color: var(--muted); font-size: 11px; }
+  #wiki-note { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+  #wiki-note:empty { display: none; }
 
   /* Transient toast (errors / no-info) */
   #toast {
@@ -583,6 +592,8 @@
       <button id="wiki-close" aria-label="Close">✕</button>
       <img id="wiki-img" alt="" />
       <h2 id="wiki-title"></h2>
+      <div id="wiki-facts"></div>
+      <p id="wiki-note"></p>
       <p id="wiki-extract"></p>
       <a id="wiki-link" target="_blank" rel="noopener">Read more on Wikipedia →</a>
     </div>
@@ -1241,6 +1252,25 @@
   function storeFreqs(id, list) {
     try { localStorage.setItem("freq:" + id, JSON.stringify({ list, t: Date.now() })); } catch (e) {}
   }
+
+  // ---- Catalogue facts cache -------------------------------------------------
+  // When a thing launched and who owns it don't change, so this needs none of
+  // the background revalidation the frequency cache does. It does age out after
+  // a month though: the facts hold still, but the way they're spelled out
+  // doesn't — the owner and launch-site tables get rebuilt now and then, and a
+  // stale copy shouldn't outlive that.
+  const SATINFO_TTL = 30 * 24 * 3600 * 1000;
+  function cachedSatInfo(id) {
+    try {
+      const o = JSON.parse(localStorage.getItem("satinfo:" + id));
+      if (o && o.info && Date.now() - o.t < SATINFO_TTL) return o.info;
+    } catch (e) {}
+    return null;
+  }
+  function storeSatInfo(id, info) {
+    try { localStorage.setItem("satinfo:" + id, JSON.stringify({ info, t: Date.now() })); } catch (e) {}
+  }
+
   function setSatrec(id, l1, l2) {
     const rec = satellite.twoline2satrec(l1, l2);
     satrecs.set(id, rec);
@@ -2345,31 +2375,79 @@
   window.addEventListener("keydown", e => { if (e.key === "Escape") { closeWiki(); hidePicker(); } });
 
   const wikiBtn = document.getElementById("wiki-btn");
+  // Catalogue rows in display order. Anything the catalogue doesn't have for a
+  // given object is skipped, so a sparse old entry just renders shorter.
+  const FACT_ROWS = [
+    ["Launched",         d => d.launched],
+    ["Owner",            d => d.country],
+    ["Type",             d => d.type],
+    ["Launch site",      d => d.launchSite],
+    ["Status",           d => d.status],
+    ["Size",             d => d.size],
+    ["Int'l designator", d => d.intlDesignator],
+    ["Decayed",          d => d.decayed]
+  ];
+  function renderFacts(info) {
+    document.getElementById("wiki-facts").innerHTML = !info ? "" : FACT_ROWS
+      .map(([label, pick]) => [label, pick(info)])
+      .filter(([, v]) => v != null && v !== "")
+      .map(([label, v]) => `<div><span>${escapeHtml(label)}</span><b>${escapeHtml(v)}</b></div>`)
+      .join("");
+  }
+  // The catalogue has a row for every object; Wikipedia has an article for about
+  // one satellite in twelve. So the facts are shown as soon as they're in hand
+  // and the article fills in behind them — this panel never comes up empty.
   wikiBtn.onclick = async () => {
     if (!followed) return;
-    const label = wikiBtn.textContent;
+    const id = followed.id, label = wikiBtn.textContent;
     wikiBtn.disabled = true; wikiBtn.textContent = "Loading…";
+
+    const img     = document.getElementById("wiki-img");
+    const title   = document.getElementById("wiki-title");
+    const note    = document.getElementById("wiki-note");
+    const extract = document.getElementById("wiki-extract");
+    const link    = document.getElementById("wiki-link");
+
+    let info = cachedSatInfo(id);
+    if (!info) {
+      try {
+        const r = await fetch(`/api/satinfo/${id}`);
+        if (r.ok) { info = await r.json(); storeSatInfo(id, info); }
+      } catch (e) { /* fall through — the article may still carry the day */ }
+    }
+    if (!followed || followed.id !== id) {          // hopped satellites mid-fetch
+      wikiBtn.disabled = false; wikiBtn.textContent = label;
+      return;
+    }
+
+    // Reset the card from last time, then put the facts up immediately.
+    img.removeAttribute("src"); img.style.display = "none";
+    extract.textContent = ""; note.textContent = "";
+    link.style.display = "none"; link.removeAttribute("href");
+    title.textContent = (info && info.name) || followed.name;
+    renderFacts(info);
+    if (info) wikiOverlay.style.display = "flex";
+    wikiBtn.disabled = false; wikiBtn.textContent = label;
+
     try {
-      const r = await fetch(`/api/wiki/${followed.id}/${encodeURIComponent(followed.name)}`);
+      const r = await fetch(`/api/wiki/${id}/${encodeURIComponent(followed.name)}`);
       if (!r.ok) throw 0;
       const d = await r.json();
       if (!d.extract) throw 0;
+      if (!followed || followed.id !== id) return;
       // Only accept http(s) URLs from the upstream response (blocks javascript:/data: schemes).
       const safeImg  = typeof d.thumbnail === "string" && /^https:\/\//i.test(d.thumbnail);
       const safeLink = typeof d.url === "string" && /^https?:\/\//i.test(d.url);
-      const img = document.getElementById("wiki-img");
       img.onerror = () => { img.style.display = "none"; };
-      if (safeImg) { img.src = d.thumbnail; img.style.display = "block"; } else { img.removeAttribute("src"); img.style.display = "none"; }
-      document.getElementById("wiki-title").textContent = d.title || followed.name;
-      document.getElementById("wiki-extract").textContent = d.extract;   // textContent → no XSS
-      const link = document.getElementById("wiki-link");
-      link.style.display = safeLink ? "inline-block" : "none";
-      if (safeLink) link.href = d.url; else link.removeAttribute("href");
+      if (safeImg) { img.src = d.thumbnail; img.style.display = "block"; }
+      if (d.title) title.textContent = d.title;
+      extract.textContent = d.extract;   // textContent → no XSS
+      if (safeLink) { link.href = d.url; link.style.display = "inline-block"; }
       wikiOverlay.style.display = "flex";
     } catch {
-      showToast("No Wikipedia info available for this satellite.");
-    } finally {
-      wikiBtn.disabled = false; wikiBtn.textContent = label;
+      if (!followed || followed.id !== id) return;
+      if (info) note.textContent = "No Wikipedia article for this one.";
+      else showToast("No information available for this satellite.");
     }
   };
 

@@ -15,7 +15,11 @@ export const VENDOR = [
   { file: "earth-blue-marble.jpg", url: "https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-blue-marble.jpg" },
   { file: "earth-topology.png",    url: "https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-topology.png" },
   { file: "night-sky.png",         url: "https://cdn.jsdelivr.net/npm/three-globe/example/img/night-sky.png" },
-  { file: "world-countries-50m.json", url: "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json" }
+  { file: "world-countries-50m.json", url: "https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json" },
+  // The satellite catalogue: name, launch date, owner, launch site, size and
+  // orbit for every cataloged object. Unlike the rest of these it goes stale —
+  // things launch and re-enter — so it's re-fetched when it's a week old.
+  { file: "satcat.csv", url: "https://celestrak.org/pub/satcat.csv", maxAgeMs: 7 * 24 * 3600e3, timeoutMs: 120_000 }
 ];
 
 export async function ensureVendor() {
@@ -23,13 +27,18 @@ export async function ensureVendor() {
   fs.mkdirSync(dir, { recursive: true });
   let missing = VENDOR.filter(v => {
     const p = path.join(dir, v.file);
-    return !fs.existsSync(p) || fs.statSync(p).size < 1000;
+    if (!fs.existsSync(p)) return true;
+    const st = fs.statSync(p);
+    if (st.size < 1000) return true;                                  // truncated/failed download
+    return v.maxAgeMs ? Date.now() - st.mtimeMs > v.maxAgeMs : false;  // stale, for the ones that age
   });
   if (!missing.length) return;
-  console.log(`  ↓ vendoring ${missing.length} asset(s) locally (first run)…`);
+  console.log(`  ↓ vendoring ${missing.length} asset(s) locally…`);
   for (const v of missing) {
     try {
-      const res = await fetch(v.url, { signal: AbortSignal.timeout(15_000) }); // a dead CDN can't hang startup
+      // Still bounded so a dead CDN can't hang startup, but entries can ask for
+      // more room — the catalogue is several MB where the rest are small.
+      const res = await fetch(v.url, { signal: AbortSignal.timeout(v.timeoutMs || 15_000) });
       if (!res.ok) throw new Error("HTTP " + res.status);
       fs.writeFileSync(path.join(dir, v.file), Buffer.from(await res.arrayBuffer()));
       console.log(`    ✓ ${v.file}`);

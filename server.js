@@ -308,6 +308,15 @@ async function wikiInfo(name, noradId, cacheKey, ttlMs) {
     return null;
   };
 
+  // 0. The baked id -> article table settles ~3,000 satellites outright: it's
+  // keyed on the catalogue number, so there's no name to misread and no fuzzy
+  // step below can drag in the wrong article.
+  const baked = noradId ? NORAD_WIKI[String(Number(noradId))] : null;
+  if (baked) {
+    const sum = await summaryFor(baked, true);
+    if (sum) return sum;
+  }
+
   // 1. ID-first: an exact Wikidata SATCAT (P377) match. Trusted outright.
   const idTitle = noradId ? await wikidataTitleByNorad(noradId, cacheKey, lookupTtl) : null;
   if (idTitle && !LISTY_RE.test(idTitle)) {
@@ -346,6 +355,90 @@ async function wikiInfo(name, noradId, cacheKey, ttlMs) {
       searchTitles = await wikiSearchSat(simple, cacheKey + ":s2", lookupTtl);
   }
   return walk(searchTitles, false);
+}
+
+// --- satellite catalogue ------------------------------------------------------
+// Wikipedia only has an article for about one satellite in twelve. CelesTrak's
+// SATCAT has a row for every cataloged object, so this is what lets the app say
+// something real about anything you click. Parsed once at startup from the
+// vendored CSV into an id -> facts map and answered from memory after that.
+function readJSON(rel, fallback) {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, rel), "utf8")); }
+  catch (e) { console.warn(`  ⚠ couldn't read ${rel}: ${e.message}`); return fallback; }
+}
+// Both baked at build time by scripts/build-data.mjs and committed, so a fresh
+// clone works without reaching anything on the network.
+const CODES = readJSON("data/satcat-codes.json", { owners: {}, sites: {}, status: {} });
+const NORAD_WIKI = readJSON("data/norad-wiki.json", {});
+const OBJECT_TYPES = { PAY: "Payload", "R/B": "Rocket body", DEB: "Debris", UNK: "Unknown" };
+const SATCAT = new Map();
+
+// Minimal quote-aware CSV split — object names are plain, but a stray quoted
+// comma shouldn't shift every later column.
+function splitCSV(line) {
+  const out = [];
+  let cur = "", quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quoted) {
+      if (c !== '"') cur += c;
+      else if (line[i + 1] === '"') { cur += '"'; i++; }   // escaped quote
+      else quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { out.push(cur); cur = ""; }
+    else cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+function loadCatalog() {
+  let text;
+  try { text = fs.readFileSync(path.join(__dirname, "public", "vendor", "satcat.csv"), "utf8"); }
+  catch (e) { return console.warn("  ⚠ no satellite catalogue — object facts will be unavailable"); }
+  const lines = text.split(/\r?\n/);
+  const col = Object.fromEntries(splitCSV(lines[0]).map((h, i) => [h.trim(), i]));
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i]) continue;
+    const c = splitCSV(lines[i]);
+    const id = (c[col.NORAD_CAT_ID] || "").trim();
+    if (!id) continue;
+    const at = k => (c[col[k]] || "").trim();
+    SATCAT.set(String(Number(id)), {
+      name: at("OBJECT_NAME"), intl: at("OBJECT_ID"), type: at("OBJECT_TYPE"),
+      owner: at("OWNER"), launched: at("LAUNCH_DATE"), site: at("LAUNCH_SITE"),
+      decayed: at("DECAY_DATE"), rcs: at("RCS"), status: at("OPS_STATUS_CODE"),
+      period: at("PERIOD"), inclination: at("INCLINATION"),
+      apogee: at("APOGEE"), perigee: at("PERIGEE")
+    });
+  }
+  console.log(`  🛰  catalogue: ${SATCAT.size.toLocaleString()} objects`);
+}
+
+// Catalogue row -> the shape the info panel wants, with CelesTrak's short codes
+// spelled out ("US" -> United States, "AFWTR" -> the range in California).
+function satInfo(id) {
+  const r = SATCAT.get(String(Number(id)));
+  if (!r) return null;
+  const num = v => (v && !isNaN(parseFloat(v)) ? parseFloat(v) : null);
+  const rcs = num(r.rcs);
+  return {
+    name: r.name || null,
+    intlDesignator: r.intl || null,
+    type: OBJECT_TYPES[r.type] || r.type || null,
+    country: CODES.owners[r.owner] || r.owner || null,
+    launched: r.launched || null,
+    launchSite: CODES.sites[r.site] || r.site || null,
+    decayed: r.decayed || null,
+    status: CODES.status[r.status] || null,
+    rcsM2: rcs,
+    size: rcs == null ? null
+      : rcs < 0.1 ? "Small (under 0.1 m²)" : rcs < 1 ? "Medium (0.1–1 m²)" : "Large (over 1 m²)",
+    periodMin: num(r.period),
+    inclinationDeg: num(r.inclination),
+    apogeeKm: num(r.apogee),
+    perigeeKm: num(r.perigee)
+  };
 }
 
 // --- routing ----------------------------------------------------------------
@@ -426,6 +519,17 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // Catalogue facts for any object. No key, no upstream call — served from
+    // the in-memory SATCAT, so it answers instantly and works for the ~87% of
+    // satellites that have no Wikipedia article at all.
+    const infoMatch = urlPath.match(/^\/api\/satinfo\/(\d+)\/?$/);
+    if (infoMatch) {
+      const info = satInfo(infoMatch[1]);
+      return info
+        ? sendJSON(res, 200, info)
+        : sendJSON(res, 404, { error: "Not in the satellite catalogue." });
+    }
+
     // Wikipedia info route also needs no n2yo key — handle before the key check.
     // Optional leading numeric NORAD id (constrained to \d+ so nothing else can
     // be smuggled upstream), then the satellite name; name-only URLs still match.
@@ -471,6 +575,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 await ensureVendor();
+loadCatalog();   // after ensureVendor: it's the vendored satcat.csv being read
 
 server.listen(PORT, () => {
   console.log(`\n  🛰  HAM running at  http://localhost:${PORT}\n`);
