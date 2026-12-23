@@ -532,6 +532,7 @@ function serveStatic(req, res) {
   let rel;
   try { rel = decodeURIComponent(req.url.split("?")[0]); }
   catch (e) { res.writeHead(400); return res.end("Bad request"); }  // malformed %-encoding
+  if (rel.includes("\0")) { res.writeHead(400); return res.end("Bad request"); }  // fs throws on null bytes
   if (rel === "/") rel = "/index.html";
   const publicDir = path.join(__dirname, "public");
   const filePath = path.join(publicDir, path.normalize(rel));
@@ -547,7 +548,7 @@ function serveStatic(req, res) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handle(req, res) {
   const urlPath = req.url.split("?")[0];
 
   if (urlPath.startsWith("/api/")) {
@@ -556,7 +557,9 @@ const server = http.createServer(async (req, res) => {
     const freqMatch = urlPath.match(/^\/api\/frequencies\/(\d+)(?:\/([^/]+))?\/?$/);
     if (freqMatch) {
       const id = freqMatch[1];
-      const name = freqMatch[2] ? decodeURIComponent(freqMatch[2]) : null;
+      let name;
+      try { name = freqMatch[2] ? decodeURIComponent(freqMatch[2]) : null; }
+      catch (e) { return sendJSON(res, 400, { error: "Bad request" }); }  // malformed %-encoding
       try {
         // Merge SatNOGS (richest) + JE9PEL + built-in. Each source degrades to []
         // on failure so one being down never blanks the panel.
@@ -623,6 +626,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   serveStatic(req, res);
+}
+
+// An async handler that throws becomes an unhandled rejection, which exits the
+// process. Catch everything here so one bad request can't take the server down.
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(e => {
+    console.error("request failed:", e);
+    if (res.headersSent) return res.destroy();
+    sendJSON(res, 500, { error: "Internal error" });
+  });
 });
 
 await ensureVendor();

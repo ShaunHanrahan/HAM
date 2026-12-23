@@ -12,7 +12,7 @@ COPY --chown=node:node public ./public
 COPY --chown=node:node data ./data
 
 USER node
-RUN node docker/prefetch-vendor.mjs
+RUN node --version && node docker/prefetch-vendor.mjs
 
 ENV PORT=10489
 EXPOSE 10489
