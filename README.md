@@ -6,17 +6,17 @@ HAM is meant to run on your own network, for yourself or your household. It's no
 
 ## Features
 
-- **3D globe.** A GPU-rendered three.js globe with earth textures and a star background. Satellites are drawn as a single GPU point cloud, so it stays smooth even with thousands of objects on screen.
-- **Three globe styles.** Buttons next to the camera controls switch between satellite imagery, an atlas-style map with country outlines, and flat land and ocean colors. The map styles are drawn locally from Natural Earth border data at 50m resolution, so they stay sharp when you zoom in and your choice is remembered.
-- **Live overhead view.** Shows what's currently above your location, filtered by category (Starlink, GPS, ISS, amateur radio, and so on). The set refreshes every 5 minutes; in between, each satellite keeps moving because the browser propagates its orbit.
-- **Your spot on the globe.** Once you allow location access or type in coordinates, a map pin marks where you are, so it's clear where the overhead view is centered. The pin stays the same size on screen as you zoom in and out.
-- **Search and jump.** Type a name to filter the overhead satellites, or enter a NORAD ID to track any satellite in the catalog.
-- **Follow mode.** Click a satellite (or a search result) to lock the camera onto it. Its full orbit path is drawn from real orbital data, and a live readout shows latitude, longitude, altitude, speed, period, and inclination.
-- **Broadcast frequencies.** The follow panel lists the satellite's transmitters (downlink, uplink, and beacon frequencies, plus mode), merged from two keyless sources and tagged by origin. One is the [SatNOGS DB](https://db.satnogs.org/), resolved by the satellite's `sat_id` rather than its NORAD id. That's more complete, and it also reaches entries SatNOGS stores without a NORAD id, including a lot of weather and imaging birds. The other is the [JE9PEL amateur-satellite list](https://www.ne.jp/asahi/hamradio/je9pel/). n2yo's own API doesn't expose frequencies, and not every satellite turns up in either source. The browser remembers whatever it last saw for each satellite, so following one you've tracked before shows its frequencies right away instead of waiting on the lookup; it still checks for updates in the background and quietly swaps in anything new.
-- **About this satellite.** One click in the follow panel opens a card with the catalogue entry for whatever you're tracking: when it launched, who owns it, which site it went up from, what sort of object it is, the kind of orbit it's in with its apogee and perigee, and roughly how big. That part comes from [CelesTrak's satellite catalogue](https://celestrak.org/), which has a row for every tracked object, so it reads the same for a spent rocket body as it does for the ISS. The few thousand satellites that also have a Wikipedia article get its photo and summary underneath, looked up by catalogue number from a table baked into the repo so it can't wander onto a different satellite.
-- **Closest pass over you.** The follow panel has a slider showing when a satellite will pass overhead. Set it to "next pass" for the very next time it rises above you, or widen the window to hours or days ahead to find whichever pass comes closest, along with its distance and how high it climbs.
+- **A detailed globe.** NASA satellite imagery that sharpens as you zoom, down to about 500 m per pixel, with real day and night, city lights, sunlight on the sea, an atmosphere, and the actual stars. Only the part you're looking at is ever loaded, and the graphics card does the moving, so it stays smooth with thousands of satellites.
+- **Three globe styles.** The layers button switches between satellite imagery, a map with country outlines, and flat land and ocean colors. Day and night, country borders and a slow spin can each be turned on or off.
+- **What's above you, live.** Every satellite over your location, updated continuously: they appear as they rise and go as they set. Low, medium, fixed (geostationary) and long orbits each have their own color and can be hidden, along with whole groups such as Starlink. Filter by category, or by how high in the sky to look.
+- **Sky chart.** Your sky as seen from the ground, with straight up in the middle and the horizon round the edge. Satellites far out in space, like GPS, show up here even when the globe is zoomed in past them. For a satellite you're following it draws the path of the pass, with times.
+- **Search everything.** Finds any object in orbit by catalogue name, common name ("Hubble"), amateur radio name ("AO-91") or catalogue number, whether or not it's above you.
+- **Follow mode.** Click a satellite, on the globe, the sky chart or a list, to lock the camera onto it. You get where to look, its next passes, its orbit, the area that can see it, and optionally its path over the ground.
+- **Radio frequencies with Doppler.** Lists the satellite's transmitters (downlink, uplink and beacon, plus mode), corrected for Doppler while it's above your horizon. They're merged from two keyless sources and labelled by origin. One is the [SatNOGS DB](https://db.satnogs.org/), resolved by the satellite's `sat_id` rather than its NORAD id, which is more complete and also reaches entries SatNOGS stores without a NORAD id. The other is the [JE9PEL amateur-satellite list](https://www.ne.jp/asahi/hamradio/je9pel/). Not every satellite turns up in either. The browser remembers what it last saw, so a satellite you've opened before shows its frequencies right away and updates in the background.
+- **About this satellite.** The catalogue entry for whatever you're tracking: when it launched, who owns it, where it went up from, what sort of object it is, its orbit and roughly how big it is. That comes from [CelesTrak's satellite catalogue](https://celestrak.org/), which has a row for every tracked object. A few thousand satellites also have a Wikipedia article, looked up by catalogue number from a table baked into the repo so it can't wander onto a different satellite.
+- **Next passes and the closest one.** Lists the next few passes with their direction, length and height, and finds the closest pass within a window you choose, up to 28 days ahead.
 - **Favorites and pass reminders.** Star a satellite and pick how many minutes of notice you want, and your browser will notify you shortly before it rises over you. The rise time is worked out on your own device from the orbital elements, and your favorites and reminders live only in your browser's local storage.
-- **Works on phones.** On small screens the sidebar becomes a bottom sheet. Swipe or tap the grabber to expand it, and the whole thing scrolls as one list so you're not hunting through nested panes. Follow a satellite and its details lead the sheet automatically. Drag with one finger to rotate the globe, pinch with two to zoom, and the rotation speed eases off as you zoom in so it stays controllable instead of racing.
+- **Works on phones.** On small screens the sidebar becomes a bottom sheet. Swipe or tap the top of it to expand it. Follow a satellite and its details lead the sheet automatically. Drag with one finger to rotate the globe, pinch with two to zoom, and the rotation speed eases off as you zoom in so it stays controllable instead of racing.
 - **n2yo proxy.** A tiny, zero-dependency Node server proxies every n2yo call, so your API key stays off the frontend and CORS is handled for you. Responses are cached briefly to stay within n2yo's rate limits. No `npm install` needed.
 
 ## Setup
@@ -42,7 +42,7 @@ You only need Docker installed, not Node.
    This pulls the published image from GitHub's container registry and runs it. No build step, no Dockerfile needed on your machine.
 
 4. **Open** <http://localhost:10489> in your browser, or `http://<your machine's LAN IP>:10489` from another device on your network.
-   Allow location access when prompted so the overhead view is centered on you. Browsers only show that prompt on HTTPS or on localhost, so opening this from another device over plain HTTP (the normal case on a LAN) won't ask, and it falls back to 0°, 0°. Click 🌐 Coordinates in the app and enter your latitude and longitude instead.
+   Allow location access when prompted so the overhead view is centered on you. Browsers only show that prompt on HTTPS or on localhost, so on another device over plain HTTP (the normal case on a LAN) type your latitude and longitude, or pick your spot on the globe. If you choose "Remember", you only have to do it once.
 
 If you'd rather skip compose, this is the same thing by hand:
 ```bash
@@ -70,7 +70,7 @@ All you need is Node 18 or newer.
    ```
    (or just `node server.js`)
 
-   On the first start, the server downloads its front-end libraries and the globe textures into `public/vendor/` and serves them from there afterwards. That means the app has no runtime dependency on any CDN: after the first run it works fully offline, apart from the live n2yo and SatNOGS data, which is inherently remote. So the first run needs internet, which it already does for the satellite data anyway.
+   On the first start, the server downloads its front-end libraries, font, star list and globe textures into `public/vendor/` and serves them from there afterwards, so the browser never depends on a CDN. Close-up imagery is fetched from NASA by the server the first time somebody zooms into an area, then kept in `public/vendor/tiles` (up to 500 MB; set `TILE_CACHE_MB` in `.env` to change it, oldest files go first). Without internet you still get the whole globe, just not new close-ups. So the first run needs internet, which it already does for the satellite data anyway.
 3. Open <http://localhost:10489> in your browser and allow location access when prompted, same as above.
 
 Either way you run it, the security posture is the same: no built-in auth on the `/api/*` proxy, so keep it on a network you trust rather than exposing it to the wider internet (more on that in Security & deployment below).
@@ -109,40 +109,41 @@ services:
 
 ```
 browser (three.js + satellite.js)
-        │  /api/above, /api/tle/:id, /api/frequencies/:id
+        │  /api/above, /api/tles, /api/search, /api/frequencies/:id, /tiles
         ▼
   Node proxy (server.js)  ──►  api.n2yo.com      (positions, TLEs; adds your API key)
-                          └──►  db.satnogs.org    (transmitter frequencies; no key)
+                          ├──►  db.satnogs.org    (transmitter frequencies; no key)
+                          └──►  gibs.earthdata.nasa.gov  (close-up imagery; no key)
 ```
 
 (The first arrow goes to whatever `N2YO_BASE` points at — n2yo.com unless you've configured your own server.)
 
 - The overhead view comes from n2yo's `/above` endpoint, where one call returns many satellites.
-- When you follow a satellite, the app fetches its TLE (orbital elements) from n2yo once, then propagates the orbit in your browser with [satellite.js](https://github.com/shashwatak/satellite-js). That gives you a smooth, continuously updating position and a full orbit path without hammering the API.
+- For each of those the app fetches the TLE (orbital elements) once, then works out its position in your browser with [satellite.js](https://github.com/shashwatak/satellite-js) about once a second. The graphics card fills in the motion between, so it's smooth without hammering the API.
+- The front end is plain JavaScript modules in `public/js`, with no build step: `orbit.js` (the maths), `sats.js` (which satellites are above you), `earth.js` and `globe.js` (the 3D view), `skyplot.js` and `app.js` (the page). `npm test` checks the maths against satellite.js, once `npm start` has downloaded it.
 
 ## Notes on rate limits
 
-n2yo enforces hourly limits per endpoint: above 100/hr, tle 1000/hr, positions 1000/hr, passes 100/hr. The `/above` limit is the tight one, so the app is built to lean on `/tle` instead, which has ten times the headroom:
+n2yo enforces hourly limits per endpoint: above 100/hr, tle 1000/hr, positions 1000/hr, passes 100/hr. HAM only uses the first two:
 
-- `/above` is called rarely, only to discover what's currently overhead, every 5 minutes (roughly 12 an hour). The server caches each response for 2 minutes on top of that.
-- The cloud animates client-side. Each satellite's TLE is fetched once, cached in your browser's `localStorage` for 12 hours (and on the server for 1 hour), then propagated locally with satellite.js every frame. Once the orbits are loaded, the dots keep moving with no further API calls.
-- Only the closest ~150 satellites are plotted (`MAX_SATS` in `index.html`), which caps the one-time TLE fetch.
-
-What still costs API calls: switching to a new category or sky radius fetches TLEs for any satellites you haven't seen before (which are then cached). Normal use stays comfortably under every limit, and you can watch your usage on your n2yo profile page.
+- `/above` is called every 5 minutes to discover what has come over the horizon (roughly 12 an hour per open page). The server shares each answer for 2 minutes.
+- TLEs are kept in the browser for 12 hours and on the server for 6, so everyone in the house shares them. The server counts what it has spent and stops loading them in bulk at 900 in an hour, keeping the last 100 for satellites you open yourself.
+- Each refresh loads orbits for at most 60 new low satellites and 90 high ones, highest in your sky first, so a new location fills in over the first few refreshes rather than using up the hour at once. The page says how many aren't shown yet.
 
 None of this applies if HAM is pointed at your own API server (see "Pointing HAM at your own API server" above) — there are no quotas to manage then.
 
 ## Customizing
 
-- **Default category and refresh rate.** Edit the `setInterval(refreshCloud, 300000)` line (the overhead-membership refresh, in ms) and the category `<select>` in `public/index.html`.
-- **Animate the whole cloud.** Right now only the followed satellite is propagated in the browser. You could fetch a TLE for every overhead satellite and animate them all, but that burns through far more of your n2yo quota.
+- **Default category and part of the sky.** Edit the `category` and `radius` `<select>`s in `public/index.html`.
+- **Refresh rate.** The end of `discover()` in `public/js/app.js` sets how often `/above` is asked: 5 minutes on n2yo, 1 minute on your own server.
+- **Colors.** The interface colors are at the top of `public/app.css`; the orbit colors are `BAND_COLORS` in `public/js/globe.js`.
 - **Refreshing the baked data.** `data/norad-wiki.json` (catalogue number to Wikipedia article) and `data/satcat-codes.json` (owner and launch-site codes) are built by `node scripts/build-data.mjs`. Both change slowly, so re-running it every few months is plenty. The catalogue itself re-downloads on its own once the local copy is a week old.
 
 ## Security & deployment
 
 - **Run it behind your own auth, or on a trusted network.** The `/api/*` proxy has no built-in authentication or rate-limiting; it just forwards requests to n2yo using your API key. Exposed raw to the internet, it becomes an open proxy that anyone could use to burn through your n2yo quota, so don't deploy it publicly without an auth layer in front.
 - **Keep your key out of git.** Your n2yo key lives only in `.env`, which is already in `.gitignore`, so never commit it. `.env.example` holds a placeholder and nothing else. If your key is ever exposed, rotate it in your [n2yo account](https://www.n2yo.com/api/).
-- Untrusted catalog text (satellite names, transmitter descriptions) is HTML-escaped before it's displayed. The proxy also constrains the upstream parameters (NORAD ids must be numbers; names are sent only as URL-encoded query values) and pins every upstream (n2yo, SatNOGS, JE9PEL, Wikipedia/Wikidata) to a fixed host, so there's no injection or SSRF surface.
+- Untrusted catalog text (satellite names, transmitter descriptions) is only ever inserted as text, never as HTML. The proxy also constrains the upstream parameters (NORAD ids must be numbers; names are sent only as URL-encoded query values) and pins every upstream (n2yo, SatNOGS, JE9PEL, NASA GIBS, Wikipedia/Wikidata) to a fixed host, so there's no injection or SSRF surface.
 
 ### Checking your key hasn't leaked into git
 
@@ -160,3 +161,7 @@ git status
 ```
 
 If `.env` ever shows up as tracked, remove it (`git rm --cached .env`) and rotate the key at n2yo. Once a secret has been pushed, treat it as compromised even if you delete it afterwards.
+
+## Credits
+
+Earth imagery is Blue Marble and Black Marble from [NASA's Global Imagery Browse Services (GIBS)](https://earthdata.nasa.gov/gibs), part of NASA's Earth Science Data and Information System. Stars come from [d3-celestial](https://github.com/ofrohn/d3-celestial), borders from [Natural Earth](https://www.naturalearthdata.com/), and the typeface is [B612](https://github.com/polarsys/b612), drawn for aircraft cockpit screens.

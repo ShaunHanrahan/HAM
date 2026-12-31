@@ -7,6 +7,7 @@ import fs from "fs";
 import zlib from "zlib";
 import path from "path";
 import { fileURLToPath } from "url";
+import { createHash } from "crypto";
 import { ensureVendor } from "./vendor.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -45,9 +46,16 @@ if (usingN2yo && !hasKey) {
 // --- tiny in-memory cache to respect n2yo rate limits -----------------------
 const cache = new Map(); // key -> { expires, data }
 const CACHE_MAX = 500;   // bound memory: distinct request URLs can't grow the cache without limit
-async function cachedFetchJSON(url, cacheKey, ttlMs, label, fetchOpts) {
+const inflight = new Map(); // key -> promise, so identical requests at once share one upstream call
+function cachedFetchJSON(url, cacheKey, ttlMs, label, fetchOpts) {
   const hit = cache.get(cacheKey);
-  if (hit && hit.expires > Date.now()) return hit.data;
+  if (hit && hit.expires > Date.now()) return Promise.resolve(hit.data);
+  if (inflight.has(cacheKey)) return inflight.get(cacheKey);
+  const p = fetchJSON(url, cacheKey, ttlMs, label, fetchOpts).finally(() => inflight.delete(cacheKey));
+  inflight.set(cacheKey, p);
+  return p;
+}
+async function fetchJSON(url, cacheKey, ttlMs, label, fetchOpts) {
   // 10s cap so a hung upstream can't hang the request with it
   let res = await fetch(url, { ...fetchOpts, signal: AbortSignal.timeout(10_000) });
   if (res.status === 429 || res.status === 503) {
@@ -60,6 +68,10 @@ async function cachedFetchJSON(url, cacheKey, ttlMs, label, fetchOpts) {
   }
   if (!res.ok) throw new Error(`${label} responded ${res.status}`);
   const data = await res.json();
+  // n2yo reports problems (bad key, hourly limit reached) as a normal 200 with
+  // an `error` field. Caching one of those would keep replaying the failure
+  // long after the limit had reset, so it's raised instead of stored.
+  if (data && typeof data.error === "string") throw new Error(data.error);
   cache.set(cacheKey, { data, expires: Date.now() + ttlMs });
   if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value); // evict oldest (insertion order)
   return data;
@@ -69,6 +81,66 @@ function n2yo(pathPart, cacheKey, ttlMs) {
   // Only n2yo itself wants the key; a self-hosted backend gets a clean URL.
   const key = usingN2yo ? `&apiKey=${API_KEY}` : "";
   return cachedFetchJSON(`${N2YO_BASE}/${pathPart}${key}`, cacheKey, ttlMs, API_LABEL);
+}
+
+// --- orbital elements ---------------------------------------------------------
+// Kept apart from the general cache: there are thousands of them, they're tiny,
+// and they stay good for hours, so they shouldn't be evicted by (or evict)
+// everything else.
+const TLE_TTL = 6 * 3600e3;
+const TLE_MAX = 20_000;
+const tleStore = new Map();    // id -> { at, data }
+const tleInflight = new Map();
+
+// n2yo allows 1000 element lookups an hour, shared by everyone using this
+// server. The overhead view asks for them in bulk, so it stops at 900 and
+// leaves the rest for satellites somebody deliberately opens.
+const TLE_HOURLY = 1000, TLE_BULK = 900;
+let tleSpent = [];
+function spendTLE(limit) {
+  if (!usingN2yo) return true;
+  const hourAgo = Date.now() - 3600e3;
+  tleSpent = tleSpent.filter(t => t > hourAgo);
+  if (tleSpent.length >= limit) return false;
+  tleSpent.push(Date.now());
+  return true;
+}
+
+async function getTLE(id, limit = TLE_HOURLY) {
+  const hit = tleStore.get(id);
+  if (hit && Date.now() - hit.at < TLE_TTL) return hit.data;
+  if (tleInflight.has(id)) return tleInflight.get(id);
+  if (!spendTLE(limit)) {
+    if (hit) return hit.data;              // a few hours old still beats nothing
+    throw Object.assign(new Error("n2yo's hourly limit is used up. New orbits will load again shortly."), { limited: true });
+  }
+  const p = n2yo(`tle/${id}`, `tle:${id}`, 60_000).then(data => {
+    if (!data || !data.tle) throw new Error("No orbit is published for this satellite.");
+    cache.delete(`tle:${id}`);             // lives in tleStore from here on
+    tleStore.set(id, { at: Date.now(), data });
+    if (tleStore.size > TLE_MAX) tleStore.delete(tleStore.keys().next().value);
+    return data;
+  }).finally(() => tleInflight.delete(id));
+  tleInflight.set(id, p);
+  return p;
+}
+
+// Many satellites in one round trip. Whatever couldn't be had is simply left
+// out, and `limited` says when that was down to the hourly budget.
+async function getTLEs(ids) {
+  const out = {};
+  let limited = false, next = 0;
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      try {
+        const d = await getTLE(id, TLE_BULK);
+        const [l1, l2] = d.tle.split(/\r?\n/);
+        out[id] = [d.info?.satname || "", l1, l2];
+      } catch (e) { if (e.limited) limited = true; }
+    }
+  }));
+  return { tles: out, limited };
 }
 
 // --- transmitter frequencies (merged from several sources, all keyless) ------
@@ -129,10 +201,20 @@ async function satnogsTransmitters(noradId, name, cacheKey, ttlMs) {
 // download instead of each re-fetching the whole CSV.
 const JE9PEL_URL = "https://www.ne.jp/asahi/hamradio/je9pel/satslist.csv";
 let je9pelPromise = null, je9pelAt = 0;
+let searchIndex = null;      // built on first search; dropped when better names arrive
+let hamNames = new Map();    // the same list, for finding birds by the names hams use
 function je9pelHz(cell) {                          // "435.310" / "436.270/10473.350" / "" -> Hz
   if (!cell) return null;
   const mhz = parseFloat(String(cell).split("/")[0].trim());
   return Number.isFinite(mhz) ? Math.round(mhz * 1e6) : null;
+}
+// Catalogue numbers past 99999 are written with a leading letter ("A1397" is
+// 101397); I and O are skipped because they read as digits.
+function parseNorad(cell) {
+  const m = String(cell || "").trim().match(/^([0-9A-HJ-NP-Z])(\d{0,8})$/i);
+  if (!m) return null;
+  const lead = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ".indexOf(m[1].toUpperCase());
+  return lead < 10 ? Number(m[0]) : m[2].length === 4 ? lead * 10000 + Number(m[2]) : null;
 }
 async function je9pelFetchMap() {
   const res = await fetch(JE9PEL_URL, { signal: AbortSignal.timeout(10_000) });
@@ -142,27 +224,30 @@ async function je9pelFetchMap() {
   for (const line of text.split(/\r?\n/)) {
     const c = line.split(";");                 // Name;NORAD;Uplink;Downlink;Beacon;Mode;Callsign;Status
     if (c.length < 8) continue;
-    const norad = parseInt(c[1], 10);
-    if (!Number.isInteger(norad)) continue;    // skips the header row too
+    const norad = parseNorad(c[1]);
+    if (norad == null) continue;               // skips the header row too
     if (!map.has(norad)) map.set(norad, []);
     map.get(norad).push({
       description: c[0].trim() || "Transmitter",
       uplink_low: je9pelHz(c[2]), downlink_low: je9pelHz(c[3]), beacon_low: je9pelHz(c[4]),
-      mode: c[5].trim() || null, alive: /active/i.test(c[7]), norad_cat_id: norad, source: "je9pel"
+      mode: c[5].trim() || null, alive: /^\s*(active|operational)/i.test(c[7]), norad_cat_id: norad, source: "je9pel"
     });
   }
   return map;
 }
+function je9pelMap(ttlMs) {
+  if (!je9pelPromise || Date.now() - je9pelAt > ttlMs) {
+    je9pelAt = Date.now();
+    je9pelPromise = je9pelFetchMap().then(map => { searchIndex = null; hamNames = map; return map; }, e => {
+      je9pelPromise = null;                       // failed download isn't cached — retry next request
+      throw e;
+    });
+  }
+  return je9pelPromise;
+}
 async function je9pelTransmitters(noradId, ttlMs) {
   try {
-    if (!je9pelPromise || Date.now() - je9pelAt > ttlMs) {
-      je9pelAt = Date.now();
-      je9pelPromise = je9pelFetchMap().catch(e => {
-        je9pelPromise = null;                       // failed download isn't cached — retry next request
-        throw e;
-      });
-    }
-    const map = await je9pelPromise;
+    const map = await je9pelMap(ttlMs);
     return (map.get(Number(noradId)) || []).filter(t => t.downlink_low || t.uplink_low || t.beacon_low);
   } catch (_) {
     return [];                                      // source down → contribute nothing
@@ -492,6 +577,103 @@ function satInfo(id) {
   };
 }
 
+// --- search -------------------------------------------------------------------
+// Finds any object still in orbit by catalogue name, number, or the name people
+// actually use: the catalogue calls Hubble "HST", so the baked Wikipedia titles
+// are searched alongside it, and so are amateur names (AO-91, SO-50), which the
+// catalogue doesn't carry at all.
+function buildSearchIndex() {
+  const rows = [];
+  for (const [id, r] of SATCAT) {
+    if (r.decayed) continue;
+    const ham = [...new Set((hamNames.get(Number(id)) || []).map(t => t.description))].slice(0, 3).join(", ");
+    const wiki = NORAD_WIKI[id] || "";
+    // Other names for it, less any that only differ in spacing or punctuation.
+    const seen = new Set([normName(r.name)]);
+    const alt = [...ham.split(", "), wiki].filter(n => n && !seen.has(normName(n)) && seen.add(normName(n))).join(", ");
+    rows.push({
+      id: Number(id), name: r.name, alt, type: OBJECT_TYPES[r.type] || null,
+      keys: [r.name, ham, wiki].filter(Boolean).map(t => t.toLowerCase()),
+      // Tie-breaks: working payloads before dead ones, both before debris.
+      weight: (r.type === "PAY" ? 4 : 0) + (r.status === "+" ? 2 : 0) + (alt ? 3 : 0)
+    });
+  }
+  return rows;
+}
+function matchScore(text, q) {
+  if (!text) return 0;
+  if (text === q) return 100;
+  const at = text.indexOf(q);
+  if (at < 0) return 0;
+  if (at === 0) return /[a-z0-9]/.test(text[q.length] || " ") ? 60 : 80;   // whole first word beats a prefix of one
+  return /[a-z0-9]/.test(text[at - 1]) ? 10 : 40;                          // start of a later word beats mid-word
+}
+function searchCatalog(query, limit = 12) {
+  searchIndex ||= buildSearchIndex();
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const hits = [];
+  for (const r of searchIndex) {
+    let s = Math.max(...r.keys.map(k => matchScore(k, q)));
+    if (/^\d+$/.test(q) && String(r.id) === q) s = 200;
+    if (s) hits.push({ r, s: s + r.weight });
+  }
+  hits.sort((x, y) => y.s - x.s || x.r.name.length - y.r.name.length || x.r.id - y.r.id);
+  return hits.slice(0, limit).map(({ r }) => ({ id: r.id, name: r.name, alt: r.alt || null, type: r.type }));
+}
+
+// --- globe imagery --------------------------------------------------------------
+// Close-up imagery is streamed from NASA GIBS (public domain, no key) one tile at
+// a time and kept on disk, so an area only ever downloads once and works offline
+// afterwards. Layer names are fixed and the coordinates are range-checked
+// integers, so nothing else can be reached through this route.
+const TILE_DIR = path.join(__dirname, "public", "vendor", "tiles");
+const TILE_MAX_BYTES = (Number(process.env.TILE_CACHE_MB) || 500) * 1e6;
+const GIBS = "https://gibs.earthdata.nasa.gov/wmts/epsg4326/best";
+const TILE_LAYERS = {
+  day:   { ext: "jpg", mime: "image/jpeg", url: (z, y, x) => `${GIBS}/BlueMarble_ShadedRelief_Bathymetry/default/500m/${z}/${y}/${x}.jpeg` },
+  night: { ext: "png", mime: "image/png",  url: (z, y, x) => `${GIBS}/VIIRS_Black_Marble/default/2016-01-01/500m/${z}/${y}/${x}.png` }
+};
+const TILE_MIN_Z = 4, TILE_MAX_Z = 7;      // 20x10 tiles at level 4, doubling each level
+const tileFiles = new Map();               // file name -> size, oldest first
+let tileBytes = 0;
+const tileJobs = new Map();
+function indexTiles() {
+  try {
+    fs.readdirSync(TILE_DIR)
+      .map(f => ({ f, st: fs.statSync(path.join(TILE_DIR, f)) }))
+      .sort((a, b) => a.st.mtimeMs - b.st.mtimeMs)
+      .forEach(({ f, st }) => { tileFiles.set(f, st.size); tileBytes += st.size; });
+  } catch (e) { /* nothing cached yet */ }
+}
+function storeTile(name, buf) {
+  try {
+    fs.mkdirSync(TILE_DIR, { recursive: true });
+    fs.writeFileSync(path.join(TILE_DIR, name), buf);
+    tileFiles.set(name, buf.length); tileBytes += buf.length;
+    for (const [old, size] of tileFiles) {
+      if (tileBytes <= TILE_MAX_BYTES) break;
+      tileFiles.delete(old); tileBytes -= size;
+      fs.rm(path.join(TILE_DIR, old), { force: true }, () => {});
+    }
+  } catch (e) { /* read-only disk: still served, just not kept */ }
+}
+async function getTile(layer, z, y, x) {
+  const L = TILE_LAYERS[layer], name = `${layer}-${z}-${y}-${x}.${L.ext}`;
+  if (tileFiles.has(name)) {
+    try { return await fs.promises.readFile(path.join(TILE_DIR, name)); }
+    catch (e) { tileBytes -= tileFiles.get(name); tileFiles.delete(name); }
+  }
+  if (!tileJobs.has(name)) tileJobs.set(name, (async () => {
+    const res = await fetch(L.url(z, y, x), { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok || !(res.headers.get("content-type") || "").startsWith("image/")) throw new Error(`NASA GIBS responded ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    storeTile(name, buf);
+    return buf;
+  })().finally(() => tileJobs.delete(name)));
+  return tileJobs.get(name);
+}
+
 // --- routing ----------------------------------------------------------------
 // Each route: [regex, ttlMs, builder(matchGroups) -> n2yo path part].
 // Params are constrained to numbers so nothing can be smuggled into the
@@ -501,14 +683,11 @@ const INT = "(\\d+)";
 const API_ROUTES = [
   {
     re: new RegExp(`^/api/above/${NUM}/${NUM}/${NUM}/${INT}/${INT}/?$`),
-    ttl: 120_000, // 2 min — /above is limited to 100 calls/hour, so cache hard
+    // n2yo limits /above to 100 calls/hour, so cache hard. Your own backend has
+    // no limit, and fresher answers mean new arrivals show up sooner.
+    ttl: usingN2yo ? 120_000 : 20_000,
     build: ([lat, lng, alt, radius, cat]) =>
       `above/${lat}/${lng}/${alt}/${radius}/${cat}/`
-  },
-  {
-    re: new RegExp(`^/api/tle/${INT}/?$`),
-    ttl: 3_600_000,
-    build: ([id]) => `tle/${id}`
   }
 ];
 
@@ -520,8 +699,11 @@ const MIME = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".svg": "image/svg+xml",
-  ".ico": "image/x-icon"
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2"
 };
+const COMPRESSIBLE = new Set([".html", ".js", ".css", ".json", ".svg"]);
+const gzipped = new Map();   // etag -> compressed body, so each file is only squeezed once
 
 function sendJSON(res, status, obj) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
@@ -543,15 +725,53 @@ function serveStatic(req, res) {
   }
   fs.readFile(filePath, (err, buf) => {
     if (err) { res.writeHead(404); return res.end("Not found"); }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(filePath)] || "application/octet-stream" });
-    res.end(buf);
+    const ext = path.extname(filePath);
+    const etag = `"${createHash("sha1").update(buf).digest("base64url")}"`;
+    const headers = {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      ETag: etag,
+      // Vendored files never change under the same name in practice; the app's
+      // own files are checked each time so an update shows up on a plain reload.
+      "Cache-Control": rel.startsWith("/vendor/") ? "public, max-age=604800" : "no-cache"
+    };
+    if (req.headers["if-none-match"] === etag) { res.writeHead(304, headers); return res.end(); }
+    if (!COMPRESSIBLE.has(ext) || !/\bgzip\b/.test(req.headers["accept-encoding"] || "")) {
+      res.writeHead(200, headers); return res.end(buf);
+    }
+    if (!gzipped.has(etag)) {
+      if (gzipped.size > 50) gzipped.clear();
+      gzipped.set(etag, zlib.gzipSync(buf));
+    }
+    res.writeHead(200, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
+    res.end(gzipped.get(etag));
   });
 }
 
 async function handle(req, res) {
   const urlPath = req.url.split("?")[0];
 
+  const tile = urlPath.match(/^\/tiles\/(day|night)\/(\d)\/(\d{1,3})\/(\d{1,3})$/);
+  if (tile) {
+    const layer = tile[1], [z, y, x] = tile.slice(2).map(Number);
+    const rows = 10 * 2 ** (z - TILE_MIN_Z);
+    if (z < TILE_MIN_Z || z > TILE_MAX_Z || y >= rows || x >= rows * 2) { res.writeHead(404); return res.end("Not found"); }
+    try {
+      const buf = await getTile(layer, z, y, x);
+      res.writeHead(200, { "Content-Type": TILE_LAYERS[layer].mime, "Cache-Control": "public, max-age=31536000, immutable" });
+      return res.end(buf);
+    } catch (e) { res.writeHead(502); return res.end("Imagery unavailable"); }
+  }
+
   if (urlPath.startsWith("/api/")) {
+    // What the page needs to know about the data behind it: with your own
+    // backend there are no quotas, so it can show everything and refresh faster.
+    if (urlPath === "/api/config") return sendJSON(res, 200, { unlimited: !usingN2yo, ready: !usingN2yo || !!hasKey });
+
+    if (urlPath === "/api/search") {
+      const q = new URL(req.url, "http://localhost").searchParams.get("q") || "";
+      return sendJSON(res, 200, { results: searchCatalog(q.slice(0, 80)) });
+    }
+
     // Frequencies route (no n2yo key required) — handle first. Optional name
     // segment enables the SatNOGS name fallback for null-NORAD entries.
     const freqMatch = urlPath.match(/^\/api\/frequencies\/(\d+)(?:\/([^/]+))?\/?$/);
@@ -611,6 +831,16 @@ async function handle(req, res) {
         error: "Server has no N2YO_API_KEY configured. See README."
       });
     }
+    const one = urlPath.match(/^\/api\/tle\/(\d{1,9})\/?$/);
+    if (one) {
+      try { return sendJSON(res, 200, await getTLE(Number(one[1]))); }
+      catch (e) { return sendJSON(res, 502, { error: e.message }); }
+    }
+    if (urlPath === "/api/tles") {
+      const raw = new URL(req.url, "http://localhost").searchParams.get("ids") || "";
+      const ids = [...new Set(raw.split(",").filter(s => /^\d{1,9}$/.test(s)).map(Number))].slice(0, 200);
+      return sendJSON(res, 200, await getTLEs(ids));
+    }
     for (const route of API_ROUTES) {
       const m = urlPath.match(route.re);
       if (m) {
@@ -639,7 +869,10 @@ const server = http.createServer((req, res) => {
 });
 
 await ensureVendor();
+indexTiles();
 loadCatalog();   // after ensureVendor: it's the vendored satcat.csv being read
+
+je9pelMap(86_400_000).catch(() => {});   // warm the amateur names; search works without them meanwhile
 
 server.listen(PORT, () => {
   console.log(`\n  🛰  HAM running at  http://localhost:${PORT}\n`);
