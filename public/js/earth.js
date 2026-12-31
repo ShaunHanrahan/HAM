@@ -48,8 +48,6 @@ const FRAG = `
         vec3 d = mix(texture2D(uDay, vUv).rgb, texture2D(tDay, vT).rgb, kDay), ni = mix(texture2D(uNight, vUv).rgb, texture2D(tNight, vT).rgb, kNight);
       #elif KIND == DAYLIT
         vec3 d = texture2D(tDay, vT).rgb, ni = vec3(0.0);
-      #elif KIND == DARK
-        vec3 d = texture2D(uDay, vUv).rgb, ni = texture2D(tNight, vT).rgb;
       #else
         vec3 d = texture2D(tDay, vT).rgb, ni = texture2D(tNight, vT).rgb;
       #endif
@@ -231,7 +229,7 @@ export function createEarth({ scene, camera, renderer, small, wake }) {
   // --- close-up tiles -----------------------------------------------------------
   // Only what's in view, at the detail the screen can actually show, is ever
   // loaded. So sharpness goes up as you zoom but the cost stays about the same.
-  const MIN_Z = 4, MAX_Z = 7, MAX_ON = small ? 28 : 48, KEEP = small ? 40 : 90;
+  const MIN_Z = 4, MAX_Z = 7, MAX_ON = small ? 28 : 48, KEEP = small ? 60 : 120;
   const tiles = new Map(), queue = [];
   let loading = 0, textures = 0, lastPick = 0;
   const frustum = new THREE.Frustum(), mat4 = new THREE.Matrix4(), sphere = new THREE.Sphere(), v1 = new THREE.Vector3();
@@ -262,9 +260,9 @@ export function createEarth({ scene, camera, renderer, small, wake }) {
     queue.push({ tile, layer });
   }
   const ready = (t, l) => !!t[l] && t[l].k === 1;
-  const settled = t => (!t.needDay || ready(t, "day")) && (!t.needNight || ready(t, "night"));
+  const settled = t => ready(t, "day") && (!t.needNight || ready(t, "night"));
   function setKind(t) {
-    const kind = !settled(t) ? "FADING" : !t.needNight ? "DAYLIT" : !t.needDay ? "DARK" : "DUSK", m = t.mesh.material;
+    const kind = !settled(t) ? "FADING" : !t.needNight ? "DAYLIT" : t.sunlit ? "DUSK" : "DARK", m = t.mesh.material;
     if (m.defines.KIND !== kind) { m.defines.KIND = kind; m.needsUpdate = true; }       // already compiled, so just a switch
   }
   function pump() {
@@ -318,8 +316,8 @@ export function createEarth({ scene, camera, renderer, small, wake }) {
       if (!t) tiles.set(key, t = makeTile(z, y, x));
       t.used = now;
       const s = v1.copy(t.centre).normalize().dot(shared.uSun.value), m = size * DEG, shade = shared.uShade.value > 0.5;
-      t.needDay = !shade || s + m > -0.12; t.needNight = shade && s - m < 0.14;
-      if (t.needDay) want(t, "day");
+      t.sunlit = !shade || s + m > -0.12; t.needNight = shade && s - m < 0.14;
+      want(t, "day");                                                 // at night too: it's the ground and coast under the lights
       if (t.needNight) want(t, "night");
       setKind(t);
       t.mesh.visible = !!((t.day && t.day.k) || (t.night && t.night.k));
